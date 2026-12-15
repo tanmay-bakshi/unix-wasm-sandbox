@@ -20,12 +20,14 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from importlib import resources
-from importlib.abc import Traversable
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, cast
 
 from . import _native
+
+if TYPE_CHECKING:
+    from importlib.abc import Traversable
 
 DEFAULT_WALL_TIME_SECONDS = 30.0
 DEFAULT_EVENT_QUEUE_SIZE = 4096
@@ -868,7 +870,7 @@ class Limits:
 def _resolve_process_limits(
     default_limits: Limits,
     limits: Limits | None,
-    wall_time_seconds: float | None | _WallTimeSecondsUnset,
+    wall_time_seconds: float | _WallTimeSecondsUnset | None,
 ) -> Limits:
     """:param default_limits: Sandbox-level process limits.
     :param limits: Complete per-process limit override.
@@ -922,7 +924,8 @@ class Sandbox:
     """An isolated UNIX-like Wasmer sandbox."""
 
     _config: SandboxConfig
-    _native_sandbox: _native.Sandbox
+    _native_sandbox: _native.Sandbox | None
+    _closed: bool
     _event_handlers: dict[int, _EventHandlerRegistration]
     _event_dispatch_task: asyncio.Task[None] | None
     _event_dispatch_generation: int
@@ -936,6 +939,8 @@ class Sandbox:
     def __init__(self, config: SandboxConfig | None = None) -> None:
         """:param config: Sandbox configuration."""
         self._config = config if config is not None else SandboxConfig()
+        self._native_sandbox = None
+        self._closed = False
         self._event_handlers = {}
         self._event_dispatch_task = None
         self._event_dispatch_generation = 0
@@ -998,13 +1003,27 @@ class Sandbox:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close event handlers and virtual executable dispatch tasks."""
+        """Close event handlers, virtual executable dispatch tasks, and native runtime."""
+        if self._closed:
+            return
+        self._closed = True
         tasks = self._async_tasks()
         try:
             self._shutdown_event_handlers()
             self.close_virtual_executables()
         finally:
-            await _drain_cancelled_tasks(tasks)
+            try:
+                await _drain_cancelled_tasks(tasks)
+            finally:
+                # Drop the native Rust runtime immediately instead of waiting on Python GC.
+                self._native_sandbox = None
+
+    def _require_native_sandbox(self) -> _native.Sandbox:
+        """Return the active native sandbox handle or raise if closed."""
+        native_sandbox = self._native_sandbox
+        if self._closed or native_sandbox is None:
+            raise SandboxError("Sandbox is closed.")
+        return native_sandbox
 
     def register_executable(
         self,
@@ -1022,11 +1041,12 @@ class Sandbox:
         :raises SandboxError: Raised when native registration fails.
         :raises ValueError: Raised when a configured path is invalid.
         """
+        native_sandbox = self._require_native_sandbox()
         paths = _normalize_virtual_executable_paths(path, tuple(aliases))
         token = self._next_virtual_executable_token
         self._next_virtual_executable_token += 1
         try:
-            self._native_sandbox.register_virtual_executable(token, paths, replace)
+            native_sandbox.register_virtual_executable(token, paths, replace)
         except RuntimeError as error:
             raise SandboxError(str(error)) from error
         self._virtual_executable_handlers[token] = handler
@@ -1043,10 +1063,11 @@ class Sandbox:
     def _remove_virtual_executable(self, token: int) -> None:
         """:param token: Handler token to remove."""
         self._virtual_executable_handlers.pop(token, None)
-        try:
-            self._native_sandbox.unregister_virtual_executable(token)
-        except RuntimeError as error:
-            raise SandboxError(str(error)) from error
+        if self._native_sandbox is not None:
+            try:
+                self._native_sandbox.unregister_virtual_executable(token)
+            except RuntimeError as error:
+                raise SandboxError(str(error)) from error
         if len(self._virtual_executable_handlers) > 0:
             return
         self._stop_virtual_executable_dispatcher()
@@ -1114,9 +1135,12 @@ class Sandbox:
         """:param request_id: Native request identifier.
         :param payload: Encoded invocation request.
         """
+        native_sandbox = self._native_sandbox
+        if native_sandbox is None:
+            return
         handler_task = asyncio.create_task(self._handle_virtual_process(payload))
         cancellation_task = asyncio.ensure_future(
-            self._native_sandbox.wait_virtual_process_cancelled(request_id)
+            native_sandbox.wait_virtual_process_cancelled(request_id)
         )
         try:
             done, _pending = await asyncio.wait(
@@ -1153,8 +1177,11 @@ class Sandbox:
         """:param request_id: Native request identifier.
         :param response: Encoded invocation response.
         """
+        native_sandbox = self._native_sandbox
+        if native_sandbox is None:
+            return
         try:
-            self._native_sandbox.complete_virtual_process(request_id, response)
+            native_sandbox.complete_virtual_process(request_id, response)
         except RuntimeError:
             LOGGER.debug(
                 "virtual executable response delivery failed\n%s",
@@ -1204,8 +1231,10 @@ class Sandbox:
         :param path_prefix: Absolute sandbox path prefix to deliver.
         :returns: Subscription that removes the handler when closed.
         :raises RuntimeError: Raised when called outside a running asyncio loop.
+        :raises SandboxError: Raised when the sandbox is closed.
         :raises ValueError: Raised when a filter value is invalid.
         """
+        self._require_native_sandbox()
         loop = asyncio.get_running_loop()
         normalized_event_types = _normalize_event_types(event_types)
         normalized_path_prefix = _normalize_event_path_prefix(path_prefix)
@@ -1233,7 +1262,8 @@ class Sandbox:
         for registration in tuple(self._event_handlers.values()):
             self._stop_event_delivery(registration)
         self._event_handlers.clear()
-        self._native_sandbox.set_event_notifications_enabled(False)
+        if self._native_sandbox is not None:
+            self._native_sandbox.set_event_notifications_enabled(False)
 
     def _shutdown_event_handlers(self) -> None:
         """Remove event handlers and stop the dispatcher task."""
@@ -1256,23 +1286,27 @@ class Sandbox:
 
     def _ensure_event_dispatcher(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """:raises RuntimeError: Raised when no asyncio loop is running."""
+        native_sandbox = self._require_native_sandbox()
         task = self._event_dispatch_task
         if task is not None and not task.done():
-            self._native_sandbox.set_event_notifications_enabled(True)
+            native_sandbox.set_event_notifications_enabled(True)
             return
         if loop is None:
             loop = asyncio.get_running_loop()
         self._event_dispatch_generation += 1
         generation = self._event_dispatch_generation
-        self._native_sandbox.clear_events_now()
-        self._native_sandbox.set_event_notifications_enabled(True)
+        native_sandbox.clear_events_now()
+        native_sandbox.set_event_notifications_enabled(True)
         self._event_dispatch_task = loop.create_task(self._dispatch_events(generation))
 
     async def _dispatch_events(self, generation: int) -> None:
         """:param generation: Dispatcher generation owned by this task."""
         try:
             while len(self._event_handlers) > 0:
-                native_event = await self._native_sandbox.next_event()
+                native_sandbox = self._native_sandbox
+                if native_sandbox is None:
+                    return
+                native_event = await native_sandbox.next_event()
                 event = SandboxEvent._from_native(native_event)
                 for registration in tuple(self._event_handlers.values()):
                     if _event_matches(registration, event):
@@ -1282,7 +1316,7 @@ class Sandbox:
         except Exception:
             LOGGER.error("sandbox event dispatcher failed\n%s", traceback.format_exc())
         finally:
-            if self._event_dispatch_generation == generation:
+            if self._event_dispatch_generation == generation and self._native_sandbox is not None:
                 self._native_sandbox.set_event_notifications_enabled(False)
 
     async def _deliver_events(
@@ -1375,6 +1409,7 @@ class Sandbox:
         :param wall_time_seconds: Per-process wall-time override.
         :returns: Running process handle.
         """
+        native_sandbox = self._require_native_sandbox()
         process_limits = _resolve_process_limits(
             self._config.limits,
             limits,
@@ -1384,7 +1419,7 @@ class Sandbox:
         process_token = self._next_process_token
         self._next_process_token += 1
         try:
-            native_process = self._native_sandbox.start(
+            native_process = native_sandbox.start(
                 process_token,
                 list(args),
                 env,
@@ -1465,6 +1500,7 @@ class Sandbox:
         :returns: Completed process details.
         :raises SandboxError: Raised when check is true and the command fails.
         """
+        native_sandbox = self._require_native_sandbox()
         input_bytes = input.encode() if isinstance(input, str) else input
         process_limits = _resolve_process_limits(
             self._config.limits,
@@ -1475,7 +1511,7 @@ class Sandbox:
         process_token = self._next_process_token
         self._next_process_token += 1
         native_task = asyncio.ensure_future(
-            self._native_sandbox.run(
+            native_sandbox.run(
                 process_token,
                 list(args),
                 input_bytes,
@@ -1488,7 +1524,7 @@ class Sandbox:
         try:
             native_result = await asyncio.shield(native_task)
         except asyncio.CancelledError:
-            self._native_sandbox.cancel_process(process_token)
+            native_sandbox.cancel_process(process_token)
             try:
                 await native_task
             except Exception:
@@ -1513,8 +1549,9 @@ class Sandbox:
         """:param path: Absolute sandbox path.
         :returns: File contents.
         """
+        native_sandbox = self._require_native_sandbox()
         try:
-            return await self._native_sandbox.read_file(path)
+            return await native_sandbox.read_file(path)
         except RuntimeError as error:
             raise SandboxError(str(error)) from error
 
@@ -1591,8 +1628,9 @@ class Sandbox:
         """:param path: Absolute sandbox path.
         :param data: File contents.
         """
+        native_sandbox = self._require_native_sandbox()
         try:
-            await self._native_sandbox.write_file(path, data)
+            await native_sandbox.write_file(path, data)
         except RuntimeError as error:
             raise SandboxError(str(error)) from error
 
@@ -1607,8 +1645,9 @@ class Sandbox:
         """:param path: Absolute sandbox path.
         :returns: Whether the path exists.
         """
+        native_sandbox = self._require_native_sandbox()
         try:
-            return await self._native_sandbox.exists(path)
+            return await native_sandbox.exists(path)
         except RuntimeError as error:
             raise SandboxError(str(error)) from error
 
@@ -1616,8 +1655,9 @@ class Sandbox:
         """:param path: Absolute sandbox path.
         :returns: Directory entry names.
         """
+        native_sandbox = self._require_native_sandbox()
         try:
-            return await self._native_sandbox.listdir(path)
+            return await native_sandbox.listdir(path)
         except RuntimeError as error:
             raise SandboxError(str(error)) from error
 
@@ -1635,6 +1675,8 @@ async def _dispatch_virtual_processes(
                 return
             native_sandbox = sandbox._native_sandbox
             del sandbox
+            if native_sandbox is None:
+                return
 
             request_id, payload = await native_sandbox.next_virtual_process()
 

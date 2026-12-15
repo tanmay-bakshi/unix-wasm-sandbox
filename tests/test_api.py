@@ -1152,3 +1152,106 @@ def test_config_rejects_relative_cwd() -> None:
     """Verify that sandbox construction validates the default working directory."""
     with pytest.raises(SandboxError, match="absolute"):
         Sandbox(SandboxConfig(cwd="relative"))
+
+
+@pytest.mark.asyncio
+async def test_aclose_is_idempotent_and_rejects_post_close_calls() -> None:
+    """Verify that aclose drops the native runtime and subsequent operations fail cleanly."""
+    sandbox = Sandbox()
+    result = await sandbox.run(["echo", "ok"])
+    assert result.stdout_text.strip() == "ok"
+
+    await sandbox.aclose()
+    await sandbox.aclose()
+
+    with pytest.raises(SandboxError, match="closed"):
+        await sandbox.run(["echo", "after-close"])
+    with pytest.raises(SandboxError, match="closed"):
+        sandbox.start(["echo", "after-close"])
+    with pytest.raises(SandboxError, match="closed"):
+        await sandbox.exists("/tmp")
+    with pytest.raises(SandboxError, match="closed"):
+        await sandbox.read_file("/tmp/missing")
+    with pytest.raises(SandboxError, match="closed"):
+        await sandbox.write_file("/tmp/out", b"data")
+    with pytest.raises(SandboxError, match="closed"):
+        await sandbox.listdir("/tmp")
+    with pytest.raises(SandboxError, match="closed"):
+        sandbox.register_executable("/usr/bin/after-close", lambda _inv: 0)
+
+    tasks_before = asyncio.all_tasks()
+    with pytest.raises(SandboxError, match="closed"):
+        sandbox.on_event(lambda _event: None)
+    assert asyncio.all_tasks() == tasks_before
+    assert len(sandbox._event_handlers) == 0
+
+
+@pytest.mark.asyncio
+async def test_aclose_releases_native_sandbox_even_when_cancelled() -> None:
+    """Verify that cancelling aclose while draining tasks still drops the native runtime."""
+    sandbox = Sandbox()
+    handler_started = asyncio.Event()
+    handler_cancelling = asyncio.Event()
+    release_handler = asyncio.Event()
+
+    async def slow_handler(_event: SandboxEvent) -> None:
+        handler_started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            handler_cancelling.set()
+            await release_handler.wait()
+            raise
+
+    sandbox.on_event(slow_handler)
+    await sandbox.write_text("/work/trigger.txt", "hi")
+    await asyncio.wait_for(handler_started.wait(), timeout=5.0)
+
+    close_task = asyncio.create_task(sandbox.aclose())
+    await asyncio.wait_for(handler_cancelling.wait(), timeout=5.0)
+    assert sandbox._native_sandbox is not None
+    with pytest.raises(SandboxError, match="closed"):
+        sandbox.start(["echo", "during-close"])
+
+    close_task.cancel()
+    await asyncio.sleep(0)
+    release_handler.set()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert sandbox._native_sandbox is None
+    with pytest.raises(SandboxError, match="closed"):
+        await sandbox.exists("/work")
+
+
+@pytest.mark.asyncio
+async def test_repeated_pipelines_keep_thread_count_bounded() -> None:
+    """Verify that repeated bash pipelines reuse pooled workers instead of leaking OS threads."""
+
+    def _os_thread_count() -> int | None:
+        status = Path("/proc/self/status")
+        if status.is_file():
+            for line in status.read_text(encoding="utf-8").splitlines():
+                if line.startswith("Threads:"):
+                    return int(line.split()[1])
+            return None
+        if sys.platform == "darwin":
+            output = subprocess.check_output(
+                ["ps", "-M", "-p", str(os.getpid())],
+                text=True,
+            )
+            return max(len(output.splitlines()) - 1, 0)
+        return None
+
+    async with Sandbox() as sandbox:
+        warm = await sandbox.run(["bash", "-c", "echo warm | wc -c"])
+        assert warm.returncode == 0
+        before = _os_thread_count()
+
+        for index in range(25):
+            res = await sandbox.run(["bash", "-c", f"echo run-{index} | grep run | wc -c"])
+            assert res.returncode == 0
+
+        after = _os_thread_count()
+        if before is not None and after is not None:
+            assert after - before <= 24, f"thread leak detected: before={before}, after={after}"

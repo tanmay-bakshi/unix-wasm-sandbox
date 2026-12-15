@@ -85,14 +85,18 @@ impl TokioTaskManager {
             .unwrap_or(NonZeroUsize::new(1).unwrap())
             .get();
         let max_threads = 200usize.max(concurrency * 100);
+        // Keep core_size small with a short idle timeout; setting core_size == max_threads causes
+        // rusty_pool to spawn a new never-retired OS thread per command, leaking threads and RSS.
+        let core_threads = concurrency.clamp(4, 16);
 
         Self {
             rt: rt.into(),
             pool: Arc::new(ThreadPool {
                 inner: rusty_pool::Builder::new()
                     .name("TokioTaskManager Thread Pool".to_string())
-                    .core_size(max_threads)
+                    .core_size(core_threads)
                     .max_size(max_threads)
+                    .keep_alive(Duration::from_secs(5))
                     .build(),
             }),
         }
